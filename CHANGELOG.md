@@ -6,6 +6,14 @@ All notable changes to Otter are recorded here. Otter follows [semantic versioni
 
 ---
 
+## [v0.3.2] - 2026-12-07
+
+- **Edit your status in a dialog** — the Slack Status page shows your status as Slack will, with an **Edit** button. Changes only apply when you click **Save**, and Save stays off until something has actually changed.
+- **All of Slack's emoji in autocomplete** — built-in emoji such as `:phone:` show up with thumbnails, alongside your workspace's custom emoji.
+- **Know when custom emoji can't load** — if Otter can't fetch your workspace's emoji, a notification says why (for example, an expired connection or no network) instead of quietly showing an old or empty list.
+
+---
+
 ## [v0.3.1] - 2026-07-30
 
 - **Install with one command** — a single PowerShell command installs Otter, instead of downloading and running an installer by hand. It also skips the "Windows protected your PC" warning a browser download runs into.

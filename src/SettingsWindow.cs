@@ -6,10 +6,11 @@ using System.Text.RegularExpressions;
 /// Otter's first-class settings window: a dark, resizable shell split into a fixed-width left
 /// navigation rail and a fluid content area. The nav switches between pages — Getting started, Slack
 /// Status, Detection, Snooze, and About — built entirely from the <see cref="Ui"/> control factory so
-/// they stay visually consistent. Edits apply directly to the live <see cref="Config"/> and persist as
-/// the user makes them — text fields commit when focus leaves, toggles and the Slack connection commit
-/// instantly — so there is no Save/Cancel step. Each commit invokes <c>onChanged</c> so the caller
-/// can persist the config and refresh the tray.
+/// they stay visually consistent. Most edits apply directly to the live <see cref="Config"/> and persist
+/// as the user makes them — text fields commit when focus leaves, toggles and the Slack connection commit
+/// instantly. The call status is the exception: it's edited in a <see cref="StatusDialog"/> with its own
+/// Save/Cancel, because it's what colleagues see and a half-typed change shouldn't go live. Each commit
+/// invokes <c>onChanged</c> so the caller can persist the config and refresh the tray.
 /// </summary>
 class SettingsWindow : Form
 {
@@ -21,6 +22,7 @@ class SettingsWindow : Form
     readonly Action<int> _onSnooze;
     readonly Action _onClearSnooze;
     readonly Action _onCheckForUpdates;
+    readonly Action<string, string> _onWarning;
 
     // The app's otter (transparent) for in-app imagery — the banner and About header.
     readonly Bitmap? _icon = Ui.LoadEmbeddedBitmap("Otter.icon.png");
@@ -41,15 +43,11 @@ class SettingsWindow : Form
     Spinner _connSpinner   = null!;
 
     // Status page.
-    TextBox    _statusTextBox = null!;
-    TextBox    _emojiBox      = null!;
-    Label      _statusPreview = null!;
-    PictureBox _previewEmoji  = null!;
+    StatusPreview _statusPreview = null!;
 
-    // Workspace custom-emoji catalogue (list + cached thumbnails), shared by the emoji autocomplete
-    // and the status preview.
+    // Emoji catalogue (built-in + workspace, with cached thumbnails), shared by the status preview and
+    // the status dialog's autocomplete.
     readonly EmojiStore _emojiStore = new();
-    EmojiAutocomplete? _emojiAutocomplete;
 
     // Snooze page.
     Label        _snoozeStatus   = null!;
@@ -65,13 +63,14 @@ class SettingsWindow : Form
     ToggleSwitch    _trackToggle = null!;
 
     public SettingsWindow(Config config, Action onChanged, Action<int> onSnooze, Action onClearSnooze,
-        Action onCheckForUpdates, IMicUsageFeed feed)
+        Action onCheckForUpdates, IMicUsageFeed feed, Action<string, string> onWarning)
     {
         _config            = config;
         _onChanged         = onChanged;
         _onSnooze          = onSnooze;
         _onClearSnooze     = onClearSnooze;
         _onCheckForUpdates = onCheckForUpdates;
+        _onWarning         = onWarning;
         _feed              = feed;
         _fluid = new FluidLayout(FluidWidth);
 
@@ -89,13 +88,6 @@ class SettingsWindow : Form
 
         BuildLayout();
         UpdateConnectionUI();
-        UpdateStatusPreview();
-
-        // A late-arriving thumbnail (or a completed catalogue refresh) should refresh the preview.
-        _emojiStore.Updated += () =>
-        {
-            if (IsHandleCreated) BeginInvoke(UpdateStatusPreview);
-        };
 
         // New mic-usage observations arrive on the signal's poll thread — refresh the live log (only
         // while the Detection page is the one on screen) on the UI thread.
@@ -127,29 +119,40 @@ class SettingsWindow : Form
         ApplyDetectionWidths();
 
         // Pull the latest workspace emoji in the background; the disk cache already backs autocomplete
-        // until this lands. Fire-and-forget — RefreshAsync swallows offline/missing-scope failures.
+        // until this lands.
         if (!string.IsNullOrEmpty(_config.SlackToken))
             _ = RefreshWorkspaceEmojiAsync();
     }
 
-    // Refreshes the workspace emoji catalogue, first ensuring the access token is current so a session
-    // that's been idle past the ~12h token lifetime still works. Failures are non-fatal — the disk
-    // cache keeps backing autocomplete.
-    async Task RefreshWorkspaceEmojiAsync()
+    const string EmojiWarningTitle = "Otter — Custom emoji unavailable";
+
+    // A failure isn't fatal (built-in emoji and the last saved custom list keep working), but it is
+    // surfaced: silently serving a stale or empty list leaves the user wondering where their emoji went.
+    async Task<bool> RefreshWorkspaceEmojiAsync()
     {
         try
         {
-            var token = await SlackClient.GetValidTokenAsync(_config);
-            await _emojiStore.RefreshAsync(token);
+            await _emojiStore.RefreshAsync(_config);
+            return true;
         }
-        catch { /* offline, or the connection lapsed — last good disk cache still serves autocomplete */ }
+        catch (Exception ex)
+        {
+            _onWarning(EmojiWarningTitle, EmojiRefreshErrorMessage(ex));
+            return false;
+        }
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    static string EmojiRefreshErrorMessage(Exception ex) => ex switch
     {
-        CommitPendingEdits();   // closing the window doesn't blur the active field — flush it first
-        base.OnFormClosing(e);
-    }
+        SlackAuthException =>
+            "Your Slack connection has expired. Reconnect on the Getting started page to load your workspace's emoji.",
+        _ when ex.Message.Contains("missing_scope") =>
+            "Otter isn't allowed to read your workspace's emoji. Reconnect on the Getting started page to grant access.",
+        HttpRequestException or TaskCanceledException =>
+            "Couldn't reach Slack to load your workspace's emoji. Built-in emoji and the last saved list still work.",
+        _ =>
+            $"Couldn't load your workspace's emoji ({ex.Message}). Built-in emoji and the last saved list still work.",
+    };
 
     // ── Shell ─────────────────────────────────────────────────────────────────────
     void BuildLayout()
@@ -173,6 +176,9 @@ class SettingsWindow : Form
         AddPage("snooze",        "Snooze",          BuildSnoozePage);
         AddPage("about",         "About",           BuildAboutPage);
         AddPage("changelog",     "Changelog",       BuildChangelogPage);
+#if DEBUG
+        AddPage("debug",         "Debug",           BuildDebugPage);
+#endif
 
         Controls.Add(_contentHost); // Fill added first…
         Controls.Add(_navPanel);    // …then the Left rail claims its edge and the content fills the rest.
@@ -186,22 +192,6 @@ class SettingsWindow : Form
     {
         _config.Save();
         _onChanged();
-    }
-
-    // Flushes text the user typed but hasn't blurred out of yet. TextBox.Leave commits on focus change,
-    // but the nav labels aren't focusable — so clicking another page or the window's close button never
-    // blurs the active field, and without this the pending edit would be lost. Commits only on a change.
-    void CommitPendingEdits()
-    {
-        bool changed = false;
-
-        var text = _statusTextBox?.Text.Trim();
-        if (text != null && text != _config.StatusText) { _config.StatusText = text; changed = true; }
-
-        var emoji = _emojiBox?.Text.Trim();
-        if (emoji != null && emoji != _config.StatusEmoji) { _config.StatusEmoji = emoji; changed = true; }
-
-        if (changed) Commit();
     }
 
     // Builds a page panel, runs its content builder, and registers the matching nav item. Pass
@@ -277,7 +267,6 @@ class SettingsWindow : Form
     void SelectPage(string key)
     {
         if (!_pages.TryGetValue(key, out var page)) return;
-        CommitPendingEdits();   // flush any unsaved text before leaving the current page
         _currentKey = key;
 
         foreach (var kv in _pages)
@@ -405,56 +394,41 @@ class SettingsWindow : Form
         page.Controls.Add(Ui.SectionTitle("Call status"));
         page.Controls.Add(Ui.BodyText(_fluid, "What Otter sets your Slack status to while you're on a call."));
 
-        page.Controls.Add(Ui.FieldCaption("Status text"));
-        _statusTextBox = Ui.MakeTextBox(_config.StatusText);
-        _fluid.AddWidth(_statusTextBox);
-        _statusTextBox.TextChanged += (_, _) => UpdateStatusPreview();
-        _statusTextBox.Leave += (_, _) => CommitPendingEdits();
-        page.Controls.Add(_statusTextBox);
+        // The saved status as Slack will show it, with Edit pinned to the card's right edge.
+        var card = new Panel { Height = 48, Margin = new Padding(0, 4, 0, 8), BackColor = Theme.CodeBg };
+        _statusPreview = new StatusPreview(_emojiStore, Theme.CodeBg);
+        _statusPreview.SetStatus(_config.StatusEmoji, _config.StatusText);
+        var editBtn = Ui.MakeButton("Edit");
+        editBtn.Margin = new Padding(0);
+        editBtn.Click += (_, _) => EditStatus();
+        card.Controls.Add(_statusPreview);
+        card.Controls.Add(editBtn);
 
-        page.Controls.Add(Ui.FieldCaption("Emoji"));
-        _emojiBox = Ui.MakeTextBox(_config.StatusEmoji);
-        _emojiBox.Width = 220;
-        _emojiBox.TextChanged += (_, _) => UpdateStatusPreview();
-        _emojiBox.Leave += (_, _) => CommitPendingEdits();
-        // Slack-style autocomplete: type ':' + a name to pick from the workspace's custom emoji.
-        _emojiAutocomplete = new EmojiAutocomplete(_emojiBox, _emojiStore);
-        page.Controls.Add(_emojiBox);
-        page.Controls.Add(Ui.FieldCaption("Type ':' to search your workspace emoji — e.g. :headphones:"));
+        void Layout()
+        {
+            const int pad = 12;
+            _statusPreview.SetMaxWidth(card.Width - editBtn.Width - pad * 3);
+            int h = Math.Max(48, _statusPreview.Height + pad * 2);
+            if (card.Height != h) { card.Height = h; return; }   // the resize re-enters Layout
+            editBtn.Location        = new Point(card.Width - editBtn.Width - pad, (card.Height - editBtn.Height) / 2);
+            _statusPreview.Location = new Point(pad, (card.Height - _statusPreview.Height) / 2);
+        }
+        card.Resize           += (_, _) => Layout();
+        _statusPreview.Resize += (_, _) => Layout();
+        _fluid.AddWidth(card);
+        Layout();
+        page.Controls.Add(card);
+    }
 
-        page.Controls.Add(Ui.Separator(_fluid));
+    void EditStatus()
+    {
+        using var dlg = new StatusDialog(_emojiStore, _config.StatusEmoji, _config.StatusText);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        page.Controls.Add(Ui.FieldCaption("Preview"));
-        // The preview is a thumbnail (for custom emoji we can render) followed by the status line.
-        var previewRow = new FlowLayoutPanel
-        {
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents  = false,
-            AutoSize      = true,
-            AutoSizeMode  = AutoSizeMode.GrowAndShrink,
-            BackColor     = Theme.CodeBg,
-            Padding       = new Padding(10, 7, 12, 7),
-            Margin        = new Padding(0, 0, 0, 8),
-        };
-        _previewEmoji = new PictureBox
-        {
-            Size     = new Size(20, 20),
-            SizeMode = PictureBoxSizeMode.Zoom,
-            Margin   = new Padding(0, 0, 6, 0),
-            Visible  = false,
-        };
-        _statusPreview = new Label
-        {
-            AutoSize  = true,
-            ForeColor = Theme.Fg,
-            BackColor = Theme.CodeBg,
-            Font      = new Font("Segoe UI", 10f, FontStyle.Regular, GraphicsUnit.Point),
-            Margin    = new Padding(0),
-            Padding   = new Padding(0, 2, 0, 0),
-        };
-        previewRow.Controls.Add(_previewEmoji);
-        previewRow.Controls.Add(_statusPreview);
-        page.Controls.Add(previewRow);
+        _config.StatusEmoji = dlg.StatusEmoji;
+        _config.StatusText  = dlg.StatusText;
+        Commit();
+        _statusPreview.SetStatus(_config.StatusEmoji, _config.StatusText);
     }
 
     // ── Detection ─────────────────────────────────────────────────────────────────────
@@ -674,29 +648,6 @@ class SettingsWindow : Form
             foreach (Control c in _micLog.Controls) c.Width = w;
     }
 
-    void UpdateStatusPreview()
-    {
-        if (_statusPreview is null) return;
-        var emoji = _emojiBox.Text.Trim();
-        var text  = _statusTextBox.Text.Trim();
-
-        // If the emoji resolves to a workspace custom emoji we have (or can fetch) an image for, show
-        // the thumbnail and drop the raw :code: from the text; otherwise fall back to the literal code.
-        Image? img = string.IsNullOrEmpty(emoji) ? null : _emojiStore.GetImageCached(emoji);
-        if (_previewEmoji is not null)
-        {
-            _previewEmoji.Image   = img;
-            _previewEmoji.Visible = img is not null;
-        }
-
-        if (string.IsNullOrEmpty(emoji) && string.IsNullOrEmpty(text))
-            _statusPreview.Text = "(no status)";
-        else if (img is not null)
-            _statusPreview.Text = text.Length > 0 ? text : "(no status text)";
-        else
-            _statusPreview.Text = $"{emoji}  {text}".Trim();
-    }
-
     // ── Snooze ──────────────────────────────────────────────────────────────────────
     void BuildSnoozePage(FlowLayoutPanel page)
     {
@@ -848,6 +799,62 @@ class SettingsWindow : Form
         return text;
     }
 
+#if DEBUG
+    // ── Debug ───────────────────────────────────────────────────────────────────────
+    // Debug builds only: triggers for states that are awkward to reproduce for real, so their UI can be
+    // checked without breaking the network or the Slack connection.
+    void BuildDebugPage(FlowLayoutPanel page)
+    {
+        page.Controls.Add(Ui.SectionTitle("Debug"));
+        page.Controls.Add(Ui.BodyText(_fluid,
+            "Only present in Debug builds. Triggers states that are hard to reproduce for real."));
+
+        page.Controls.Add(Ui.SubHeading("Custom emoji failure notification"));
+        page.Controls.Add(Ui.BodyText(_fluid,
+            "Shows the notification for each kind of failure. Nothing is changed and nothing is sent to Slack."));
+
+        Button Simulate(string label, Exception ex)
+        {
+            var b = Ui.MakeButton(label);
+            b.Click += (_, _) => _onWarning(EmojiWarningTitle, EmojiRefreshErrorMessage(ex));
+            return b;
+        }
+
+        var row1 = Ui.ButtonRow();
+        row1.Controls.Add(Simulate("Expired connection", new SlackAuthException("token_revoked")));
+        row1.Controls.Add(Simulate("Missing permission", new InvalidOperationException("Slack API error: missing_scope")));
+        page.Controls.Add(row1);
+
+        var row2 = Ui.ButtonRow();
+        row2.Controls.Add(Simulate("Network failure", new HttpRequestException("No such host is known.")));
+        row2.Controls.Add(Simulate("Other Slack error", new InvalidOperationException("Slack API error: team_access_not_granted")));
+        page.Controls.Add(row2);
+
+        page.Controls.Add(Ui.Separator(_fluid));
+
+        page.Controls.Add(Ui.SubHeading("Workspace emoji"));
+        page.Controls.Add(Ui.BodyText(_fluid,
+            "Fetches the custom emoji from Slack now, as opening Settings does. A failure shows the real notification."));
+
+        var refreshRow = Ui.ButtonRow();
+        var refreshBtn = Ui.MakeButton("Refresh now");
+        var result     = new Label { AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(4, 7, 0, 0) };
+        refreshBtn.Click += async (_, _) =>
+        {
+            refreshBtn.Enabled = false;
+            result.ForeColor   = Theme.Muted;
+            result.Text        = "Refreshing…";
+            bool ok = await RefreshWorkspaceEmojiAsync();
+            result.ForeColor   = ok ? Theme.Green : Theme.Orange;
+            result.Text        = ok ? $"Loaded at {DateTime.Now:h:mm:ss tt}" : $"Failed at {DateTime.Now:h:mm:ss tt}";
+            refreshBtn.Enabled = true;
+        };
+        refreshRow.Controls.Add(refreshBtn);
+        refreshRow.Controls.Add(result);
+        page.Controls.Add(refreshRow);
+    }
+#endif
+
     // ── Connection state ────────────────────────────────────────────────────────────
     void UpdateConnectionUI()
     {
@@ -888,7 +895,7 @@ class SettingsWindow : Form
 
             // The new token now carries emoji:read — pull the workspace emoji straight away so
             // autocomplete works without waiting for the next time Settings is reopened.
-            _ = _emojiStore.RefreshAsync(auth.Token);
+            _ = RefreshWorkspaceEmojiAsync();
 
             // Slack hands the code back via the otter:// scheme, which leaves the browser sitting on a
             // blank/"stuck" tab. Pull this window to the front so the user sees the success here, and
@@ -944,7 +951,6 @@ class SettingsWindow : Form
         {
             _feed.CapturesChanged -= OnCapturesChanged;
             _icon?.Dispose();
-            _emojiAutocomplete?.Dispose();
             _emojiStore.Dispose();
         }
         base.Dispose(disposing);

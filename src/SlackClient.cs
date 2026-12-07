@@ -96,8 +96,9 @@ static class SlackClient
     /// Fetches the workspace's custom emoji via the <c>emoji.list</c> method (requires the
     /// <c>emoji:read</c> scope). Returns a map of emoji name (no colons) → image URL. Built-in
     /// standard emoji aren't returned by Slack; only custom uploads are. Aliases (values of the
-    /// form <c>alias:other</c>) are followed to the underlying image, and any that resolve to a
-    /// standard emoji (no URL) are dropped.
+    /// form <c>alias:other</c>) are followed to the underlying image; one that ends at a name
+    /// outside the custom set (normally a built-in emoji) is returned as <c>alias:name</c> for
+    /// the caller to resolve.
     /// </summary>
     public static async Task<Dictionary<string, string>> GetEmojiListAsync(string token)
     {
@@ -117,27 +118,29 @@ static class SlackClient
             foreach (var p in emoji.EnumerateObject())
                 raw[p.Name] = p.Value.GetString() ?? "";
 
-        // Resolve alias chains down to a real image URL; drop anything that doesn't end at one.
+        // Resolve alias chains down to a real image URL or an alias of a non-custom emoji; drop the rest.
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var name in raw.Keys)
         {
-            var url = ResolveEmoji(raw, name, 0);
-            if (url is not null && url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                result[name] = url;
+            var value = ResolveEmoji(raw, name, 0);
+            if (value is not null && (value.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                                      || value.StartsWith(EmojiAliasPrefix, StringComparison.Ordinal)))
+                result[name] = value;
         }
         return result;
     }
 
-    // Follows alias: references to the underlying value. Returns null on a missing target,
-    // a standard-emoji alias (no URL), or a suspiciously deep chain.
+    const string EmojiAliasPrefix = "alias:";
+
+    // Follows alias: references through the custom set. Returns the final value, "alias:target" when
+    // the chain leaves the custom set, or null for a suspiciously deep chain.
     static string? ResolveEmoji(Dictionary<string, string> map, string name, int depth)
     {
         if (depth > 10) return null;
-        if (!map.TryGetValue(name, out var value)) return null;
-        const string aliasPrefix = "alias:";
-        return value.StartsWith(aliasPrefix, StringComparison.Ordinal)
-            ? ResolveEmoji(map, value[aliasPrefix.Length..], depth + 1)
-            : value;
+        var value = map[name];
+        if (!value.StartsWith(EmojiAliasPrefix, StringComparison.Ordinal)) return value;
+        var target = value[EmojiAliasPrefix.Length..];
+        return map.ContainsKey(target) ? ResolveEmoji(map, target, depth + 1) : value;
     }
 
     // ── OAuth ─────────────────────────────────────────────────────────────────

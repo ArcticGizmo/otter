@@ -2,9 +2,9 @@ namespace Otter;
 
 /// <summary>
 /// Slack-style emoji autocomplete bolted onto a plain <see cref="TextBox"/>. As the user types an
-/// emoji token — a <c>:</c> followed by name characters — a dark list of matching workspace emoji
-/// (with thumbnails) appears beneath the box; accepting one rewrites the token to <c>:name:</c>. The
-/// box stays a normal free-text field, so standard emoji (which Slack doesn't enumerate) can still be
+/// emoji token — a <c>:</c> followed by name characters — a dark list of matching emoji (built-in and
+/// workspace, with thumbnails) appears beneath the box; accepting one rewrites the token to
+/// <c>:name:</c>. The box stays a normal free-text field, so anything the catalogue lacks can still be
 /// typed by hand.
 ///
 /// The list is a <see cref="EmojiPopupList"/> added as a child of the owning <see cref="Form"/> and
@@ -47,11 +47,12 @@ sealed class EmojiAutocomplete : IDisposable
         _box.TextChanged += (_, _) => UpdateFromCaret();
         _box.LostFocus   += (_, _) => Close(); // focus can't enter the list, so any loss = dismiss
 
-        // Tab is normally swallowed for focus traversal before it reaches KeyDown. While the popup is
-        // open, claim it as an input key so Tab accepts the highlighted emoji like Enter does.
+        // Tab, Enter and Escape are normally consumed as dialog keys (focus traversal, AcceptButton,
+        // CancelButton) before they reach KeyDown. While the popup is open, claim them as input keys so
+        // they act on the list instead of saving or closing the window.
         _box.PreviewKeyDown += (_, e) =>
         {
-            if (_open && e.KeyCode == Keys.Tab) e.IsInputKey = true;
+            if (_open && e.KeyCode is Keys.Tab or Keys.Enter or Keys.Escape) e.IsInputKey = true;
         };
 
         // A thumbnail arriving late, or the catalogue refreshing, should repaint the open list.
@@ -76,11 +77,12 @@ sealed class EmojiAutocomplete : IDisposable
             if (!IsNameChar(c)) break;
         }
         if (start < 0) { Close(); return; }
+        if (!EnsureAttached()) return;
 
         _tokenStart = start;
         var query   = text.Substring(start + 1, caret - start - 1);
 
-        var matches = _store.Search(query, MaxItems);
+        var matches = _store.Search(query, VisibleItemCount());
         if (matches.Count == 0) { Close(); return; }
 
         _list.SetItems(matches);
@@ -90,14 +92,20 @@ sealed class EmojiAutocomplete : IDisposable
     static bool IsNameChar(char c) => char.IsLetterOrDigit(c) || c is '_' or '-' or '+';
 
     // ── Show / hide ─────────────────────────────────────────────────────────────────
+    // Just below the box, in the owner form's client coordinates.
+    Point PopupOrigin() => _ownerForm!.PointToClient(_box.PointToScreen(new Point(0, _box.Height)));
+
+    // The list lives inside the owner form, so anything past its bottom edge is clipped rather than
+    // drawn over the desktop. Offer only as many rows as fit, so the highlighted row is always visible.
+    int VisibleItemCount()
+    {
+        int room = _ownerForm!.ClientSize.Height - PopupOrigin().Y - 4;
+        return Math.Clamp(room / ItemHeight, 1, MaxItems);
+    }
+
     void ShowPopup()
     {
-        if (!EnsureAttached()) return;
-
-        // Position just below the box, in the owner form's client coordinates.
-        var screen   = _box.PointToScreen(new Point(0, _box.Height));
-        var clientPt = _ownerForm!.PointToClient(screen);
-        _list.Bounds = new Rectangle(clientPt, new Size(PopupWidth, _list.PreferredHeight(MaxItems)));
+        _list.Bounds = new Rectangle(PopupOrigin(), new Size(PopupWidth, _list.PreferredHeight(MaxItems)));
 
         _list.Visible = true;
         _list.BringToFront();

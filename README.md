@@ -56,7 +56,7 @@ $want = (Select-String -Path SHA256SUMS.txt -Pattern 'Otter-win-Setup.exe').Line
 1. Install Otter with the one-liner above — it appears in your system tray.
 2. Left-click the tray icon to open settings.
 3. On **Getting started**, click **Connect** to sign in to your Slack workspace.
-4. Set the status text and emoji you'd like under **Status** (or keep the defaults).
+4. On **Slack Status**, click **Edit** to set the status text and emoji you'd like (or keep the defaults).
 5. That's it. Next time you join a Teams call, your Slack status updates itself.
 
 > **Note:** Otter is a Windows app and currently detects Microsoft Teams calls. Support for more apps and signals is on the way.
