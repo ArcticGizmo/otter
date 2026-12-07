@@ -185,7 +185,8 @@ class TrayApp : IDisposable
         // Shown modeless (no owner) so it's a free-standing top-level window we can move between
         // virtual desktops. It edits the live config and persists each change itself, calling back
         // here so the tray reflects edits as they happen — there's no Save/Cancel round-trip.
-        var form = new SettingsWindow(_config, OnSettingsChanged, Snooze, ClearSnooze, CheckForUpdates, _mic);
+        var form = new SettingsWindow(_config, OnSettingsChanged, Snooze, ClearSnooze, CheckForUpdates, _mic,
+            (title, message) => _tray.ShowBalloonTip(6_000, title, message, ToolTipIcon.Warning));
         _settingsForm = form;
         form.FormClosed += (_, _) => { form.Dispose(); _settingsForm = null; };
         form.Show();

@@ -112,7 +112,7 @@ Print, plainly:
 ## Notes
 
 - This skill does **not** commit, tag, or push — it only edits the two files and reports.
-  Tagging happens separately (see `publish.bat`, which reads the version from the csproj).
+  Tagging happens separately: `/release-next-version` merges the branch, tags it with the csproj version and watches the Release workflow.
 - Only the patch component is bumped by default. If the user wants a minor/major bump, they'll
   say so — follow their instruction instead of auto-incrementing patch.
 - The changelog is embedded into the app (`Otter.CHANGELOG.md`) and rendered on the settings
